@@ -98,6 +98,10 @@ _X402_GATED_PATHS = {"/", "/sentiment"}
 @app.exception_handler(RequestValidationError)
 async def _malformed_body_on_gated_route(request: Request, exc: RequestValidationError):
     if x402_status == "enabled" and request.url.path in _X402_GATED_PATHS:
+        logging.getLogger("crypto_sentiment_asp.x402").error(
+            "malformed-body 402 triggered: method=%s path=%s errors=%s",
+            request.method, request.url.path, exc.errors(),
+        )
         return x402.malformed_request_response(str(request.url))
     return await request_validation_exception_handler(request, exc)
 

@@ -226,20 +226,21 @@ def build_middleware():
         secret_key=os.environ["OKX_SECRET_KEY"],
         passphrase=os.environ["OKX_PASSPHRASE"],
     )
-    # sync_settle=False (SDK default is True): with sync settlement, OKX's
-    # /settle call blocks the entire request until the on-chain tx is
-    # confirmed on X Layer before responding - inside a Vercel serverless
-    # function this competes with the same request-duration budget as the
-    # sentiment lookup itself. A real test payment (2026-07-19 16:28 UTC,
-    # buyer agent 6705, tx 0x49a297...) verified successfully (facilitator
-    # /verify returned 200) but the caller never received a score and got a
-    # bare 402 on retry - consistent with settlement blocking/timing out
-    # after verify succeeded, since PaymentMiddlewareASGI silently discards
-    # the already-computed response and returns an empty 402 whenever
-    # process_settlement() fails or throws for ANY reason (see
-    # x402/http/middleware/fastapi.py). Async settlement returns as soon as
-    # the tx is broadcast instead of waiting for confirmation, removing
-    # that blocking wait from the request's critical path.
+    # sync_settle=False (SDK default is True, and OKX's own documented
+    # Python example uses True): tried reverting to the documented default
+    # on 2026-07-27 to chase a hypothesis that async settlement was the
+    # cause of repeated x402-validation rejections. Empirically wrong and
+    # actively broken: 2/2 real live paid calls against the deployed
+    # sync_settle=True build got a bare 402 back with verify succeeding but
+    # NO settle call ever reaching OKX's facilitator (no outbound /settle
+    # HTTP request logged, no on_settle_failure hook fired) - the failure
+    # happens before the network call, inside the SDK's own settle path,
+    # for reasons not established. No funds were lost (x402's
+    # don't-settle-on-error behavior held), but the endpoint was
+    # non-functional for real payments. sync_settle=False remains the only
+    # config verified to complete real settlements end-to-end (see the
+    # 2026-07-20/21 session notes) - do not flip this back without a fix
+    # verified by a real live paid call first.
     facilitator = OKXFacilitatorClient(OKXFacilitatorConfig(auth=auth, sync_settle=False))
 
     server = x402ResourceServer(facilitator)
@@ -250,11 +251,68 @@ def build_middleware():
     price = os.getenv("X402_PRICE_USDC", "0.1")
     pay_to = os.environ["X402_RECEIVING_ADDRESS"]
 
+    # Bazaar outputSchema (root cause fix, 2026-07-27): without this, a
+    # generic x402 client - including `onchainos payment quote`/`pay` AND,
+    # very likely, OKX's own review probe - has no way to discover that the
+    # paid request needs a JSON body at all. Confirmed live: a real paid
+    # POST /sentiment replay arrived with NO body whatsoever
+    # (RequestValidationError: loc=('body',), input=None), which our own
+    # malformed_request_response() correctly converts to a 402 - but that
+    # 402 is indistinguishable from a genuine settlement failure to an
+    # outside prober, and would make a full pay-and-get-real-data round
+    # trip fail from ANY generic caller, every time, regardless of the
+    # sync_settle setting or anything else - a much better explanation for
+    # 6 straight "has not passed x402 standard validation" rejections than
+    # any of the settlement-layer theories tried today. `extra` is the
+    # designated free-form field on PaymentOption/PaymentRequirements for
+    # exactly this kind of vendor/Bazaar extension (V2 has no dedicated
+    # output_schema field the way V1 does - see x402/schemas/payments.py).
+    _body_schema = {
+        "type": "object",
+        "properties": {
+            "token": {
+                "type": "string",
+                "description": "Ticker/name (e.g. 'SOL') OR a contract address (e.g. '0x...' or a Solana mint)",
+            },
+            "contract_address": {
+                "type": "string",
+                "description": "Token contract address, e.g. '0x...' or a Solana mint address",
+            },
+            "chain": {
+                "type": "string",
+                "description": "Chain the contract lives on, e.g. 'ethereum', 'solana', 'base'. Optional.",
+            },
+            "category_hint": {
+                "type": "string",
+                "enum": ["meme", "layer1", "layer2", "defi", "ai-depin", "other"],
+            },
+        },
+        "required": ["token"],
+    }
+    body_output_schema = {
+        "input": {"type": "http", "method": "POST", "bodyType": "json", "body": _body_schema}
+    }
+    query_output_schema = {
+        "input": {
+            "type": "http",
+            "method": "GET",
+            "queryParams": {k: v for k, v in _body_schema["properties"].items()},
+        }
+    }
+
     payment_option = PaymentOption(
         scheme="exact",
         pay_to=pay_to,
         price=f"${price}",
         network="eip155:196",
+        extra={"outputSchema": body_output_schema},
+    )
+    get_payment_option = PaymentOption(
+        scheme="exact",
+        pay_to=pay_to,
+        price=f"${price}",
+        network="eip155:196",
+        extra={"outputSchema": query_output_schema},
     )
 
     global _server, _payment_option
@@ -284,7 +342,7 @@ def build_middleware():
             mime_type="application/json",
         ),
         "GET /sentiment": RouteConfig(
-            accepts=payment_option,
+            accepts=get_payment_option,
             description="Crypto sentiment analysis (per-call)",
             mime_type="application/json",
         ),
