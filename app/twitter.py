@@ -1,4 +1,5 @@
-"""twitterapi.io client (third-party Twitter data provider).
+"""Set SORSA_API_KEY for Sorsa search (one potentially billable page per query).
+Without it the original twitterapi.io client is used.
 
 NOT the official api.twitter.com v2 API. twitterapi.io is a paid,
 per-call wrapper around Twitter data: https://docs.twitterapi.io - auth
@@ -29,20 +30,29 @@ def _get_api_key() -> str | None:
 
 async def get_recent_mentions(client: httpx.AsyncClient, query: str) -> dict | None:
     api_key = _get_api_key()
-    if not api_key:
+    sorsa_key = os.getenv("SORSA_API_KEY", "").strip()
+    if not (sorsa_key or api_key):
         return None
 
     since_ts = int(time.time()) - 24 * 3600
     search_query = f"({query}) since_time:{since_ts}"
 
     try:
-        resp = await client.get(
-            SEARCH_URL,
-            headers={"X-API-Key": api_key},
-            params={"query": search_query, "queryType": "Latest", "cursor": ""},
-        )
+        if sorsa_key:
+            resp = await client.post(
+                "https://api.sorsa.io/v3/search-tweets",
+                headers={"ApiKey": sorsa_key},
+                json={"query": search_query, "order": "latest"},
+            )
+        else:
+            resp = await client.get(
+                SEARCH_URL,
+                headers={"X-API-Key": api_key},
+                params={"query": search_query, "queryType": "Latest", "cursor": ""},
+            )
         if resp.status_code == 401:
-            return {"available": False, "reason": "unauthorized - check TWITTERAPI_IO_KEY"}
+            key_name = "SORSA_API_KEY" if sorsa_key else "TWITTERAPI_IO_KEY"
+            return {"available": False, "reason": f"unauthorized - check {key_name}"}
         if resp.status_code == 403:
             return {"available": False, "reason": "forbidden - check account status/credits"}
         if resp.status_code == 429:
@@ -54,11 +64,11 @@ async def get_recent_mentions(client: httpx.AsyncClient, query: str) -> dict | N
             }
 
         data = resp.json()
-        tweets = data.get("tweets", [])
+        tweets = data["tweets"] if sorsa_key else data.get("tweets", [])
         total_engagement = sum(
-            (t.get("likeCount") or 0)
-            + (t.get("retweetCount") or 0)
-            + (t.get("quoteCount") or 0)
+            (t.get("likes_count" if sorsa_key else "likeCount") or 0)
+            + (t.get("retweet_count" if sorsa_key else "retweetCount") or 0)
+            + (t.get("quote_count" if sorsa_key else "quoteCount") or 0)
             for t in tweets
         )
         # Raw tweet text, so scoring.py can run keyword-based tone analysis
@@ -66,13 +76,14 @@ async def get_recent_mentions(client: httpx.AsyncClient, query: str) -> dict | N
         # Insufficient Data - this is real live text we're already paying
         # to fetch for Social Buzz, just not previously used for anything
         # beyond counting.
-        texts = [t.get("text") for t in tweets if t.get("text")]
+        field = "full_text" if sorsa_key else "text"
+        texts = [t[field] for t in tweets if t.get(field)]
         return {
             "available": True,
             "mention_count": len(tweets),
             "total_engagement": total_engagement,
             "sample_size": len(tweets),
-            "has_more": data.get("has_next_page", False),
+            "has_more": bool(data.get("next_cursor")) if sorsa_key else data.get("has_next_page", False),
             "texts": texts,
         }
     except Exception as e:
